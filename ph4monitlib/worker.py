@@ -43,6 +43,9 @@ class AsyncWorker:
                 await next_task
             except asyncio.QueueEmpty:
                 await asyncio.sleep(0.05)
+            except Exception as e:
+                # One failed task (e.g., Telegram timeout) must not terminate the whole work loop
+                logger.error(f"Top-level error at async worker {e}", exc_info=e)
 
     def enqueue(self, task):
         """Enqueues coroutine function for execution"""

@@ -3,15 +3,28 @@
 import asyncio
 import logging
 import threading
-from typing import Optional
+from typing import List, Optional
 
 from telegram import Update, User
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
 from ph4monitlib import call_not_none, coalesce, defvalkey
 
 logger = logging.getLogger(__name__)
+
+# Telegram rejects messages over 4096 characters
+MAX_MESSAGE_LEN = 4000
+
+
+def split_message(text: str, limit: int = MAX_MESSAGE_LEN) -> List[str]:
+    """Splits text to parts Telegram accepts, preferably at line ends."""
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 1, limit) + 1 or limit
+        parts.append(text[:cut])
+        text = text[cut:]
+    return parts + [text]
 
 
 class TelegramBot:
@@ -42,6 +55,8 @@ class TelegramBot:
         self.allowed_userids = []
         self.registered_chat_ids = []
         self.registered_chat_ids_set = set()
+        self.send_attempts = 3
+        self.send_retry_delay = 2
         self.start_error = None
         self.start_finished = False
         self.help_commands = [
@@ -252,7 +267,24 @@ class TelegramBot:
     async def reply_msg(self, text, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.effective_chat:
             return
-        await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+        await self._send_text(context.bot, update.effective_chat.id, text)
+
+    async def _send_text(self, bot, chat_id, text, **kwargs):
+        """Sends text in parts if it is too long, retries network errors. Returns the last message."""
+        msg = None
+        for part in split_message(text):
+            for attempt in range(1, self.send_attempts + 1):
+                try:
+                    msg = await bot.send_message(chat_id=chat_id, text=part, **kwargs)
+                    break
+                except BadRequest:  # subclass of NetworkError, but retrying does not help
+                    raise
+                except NetworkError as e:
+                    if attempt == self.send_attempts:
+                        raise
+                    logger.warning(f"Telegram send failed, attempt {attempt}: {e}")
+                    await asyncio.sleep(self.send_retry_delay)
+        return msg
 
     async def send_telegram_notif(self, notif, edit_last=None):
         if self.disabled:
@@ -283,7 +315,7 @@ class TelegramBot:
         if self.disabled:
             return None
 
-        return await self.bot_app.bot.send_message(chat_id, text, **kwargs)
+        return await self._send_text(self.bot_app.bot, chat_id, text, **kwargs)
 
     async def edit_message(self, chat_id, message_id, text, **kwargs):
         if self.disabled:
