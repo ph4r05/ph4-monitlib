@@ -6,10 +6,17 @@ import threading
 from typing import List, Optional
 
 from telegram import Update, User
-from telegram.error import BadRequest, NetworkError, TelegramError
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from ph4monitlib import call_not_none, coalesce, defvalkey
+from ph4monitlib.mute import Mute
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +64,15 @@ class TelegramBot:
         self.registered_chat_ids_set = set()
         self.send_attempts = 3
         self.send_retry_delay = 2
+        self.start_retry_delay = 10
+        self.start_retry_delay_max = 5 * 60
+        self.start_retry_task = None
         self.start_error = None
         self.start_finished = False
         self.help_commands = [
             "/start - register",
             "/stop - deregister",
+            "/help - this list",
         ]
 
     def init_bot(self):
@@ -85,6 +96,10 @@ class TelegramBot:
 
     def add_handlers(self, handlers):
         self.bot_app.add_handlers(handlers)
+
+    def add_help_commands(self, commands):
+        """Adds lines to the /help text, can be called repeatedly."""
+        self.help_commands += [x for x in commands if x not in self.help_commands]
 
     def get_polling_args(self):
         args = self.polling_args or {}
@@ -166,6 +181,10 @@ class TelegramBot:
         try:
             if not self.bot_app:
                 self.init_bot()
+            # Has to be the last handler. Private chats only, not to answer other people and bots in groups.
+            self.bot_app.add_handler(
+                MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE, self.bot_unknown)
+            )
             await self.bot_app.initialize()
             if self.bot_app.post_init:
                 await self.bot_app.post_init(self.bot_app)
@@ -181,10 +200,49 @@ class TelegramBot:
             self.start_error = e
             raise
 
-    async def stop_bot_async(self):
+    async def start_with_retry(self, start_fnc=None):
+        """Starts the bot. If it fails, e.g., the network is not up yet, keeps trying in the background.
+        start_fnc has to create a new bot_app with init_bot() on each call. Notifications are dropped meanwhile."""
         if self.disabled:
             logger.info("Telegram bot disabled")
             return
+        if not await self._try_start(start_fnc):
+            self.start_retry_task = asyncio.create_task(self._retry_start(start_fnc))
+
+    async def _try_start(self, start_fnc=None) -> bool:
+        """Returns False if the start failed and is worth retrying."""
+        try:
+            self.disabled = False
+            if start_fnc:
+                await start_fnc()
+            else:
+                self.init_bot()
+                await self.start_bot_async()
+            return True
+        except Exception as e:
+            logger.error(f"Could not start telegram bot: {e}")
+            await self._shutdown_bot()
+            self.disabled = True
+            return isinstance(e, InvalidToken)
+
+    async def _retry_start(self, start_fnc=None):
+        delay = self.start_retry_delay
+        while True:
+            await asyncio.sleep(delay)
+            logger.info("Retrying telegram bot start")
+            if await self._try_start(start_fnc):
+                return
+            delay = min(delay * 2, self.start_retry_delay_max)
+
+    async def stop_bot_async(self):
+        if self.start_retry_task:
+            self.start_retry_task.cancel()
+        if self.disabled:
+            logger.info("Telegram bot disabled")
+            return
+        await self._shutdown_bot()
+
+    async def _shutdown_bot(self):
         if not self.bot_app:
             return
 
@@ -220,16 +278,17 @@ class TelegramBot:
         await context.bot.send_message(chat_id=update.effective_chat.id, text="Fuck off")
 
     async def check_user(self, method, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if update.message is None:
+        message = update.effective_message  # edited messages too
+        if message is None:
             logger.error("message")
             return False
         if update.effective_chat is None:
             logger.error("effective chat is None")
             return False
 
-        user_allowed = self.is_user_allowed(update.message.from_user)
+        user_allowed = self.is_user_allowed(message.from_user)
         logger.info(
-            f'New "{method}" message with chat_id: {update.effective_chat.id}, from {update.message.from_user}'
+            f'New "{method}" message with chat_id: {update.effective_chat.id}, from {message.from_user}'
             f", allowed {user_allowed}"
         )
         if not user_allowed:
@@ -238,13 +297,16 @@ class TelegramBot:
         return True
 
     async def bot_cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await self.check_user("start", update, context):
+        if not await self.check_user("help", update, context):
             return
-        if not update.effective_chat:
-            return
+        await self.reply_msg("Help: \n" + "\n".join(self.help_commands), update, context)
 
-        help_txt = "Help: \n" + "\n".join(self.help_commands)
-        await context.bot.send_message(chat_id=update.effective_chat.id, text=help_txt)
+    async def bot_unknown(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Unknown command or a plain text"""
+        if not self.is_user_allowed(update.effective_user):
+            return
+        logger.info("Unknown command received")
+        await self.reply_msg("Unknown command. Help: \n" + "\n".join(self.help_commands), update, context)
 
     async def bot_cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.check_user("start", update, context):
@@ -262,7 +324,7 @@ class TelegramBot:
             return
 
         await context.bot.send_message(chat_id=update.effective_chat.id, text="Deregistering you")
-        self.registered_chat_ids_set.remove(update.effective_chat.id)
+        self.registered_chat_ids_set.discard(update.effective_chat.id)
 
     async def reply_msg(self, text, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.effective_chat:
@@ -347,3 +409,13 @@ class CmdHelper:
 
     async def reply_msg(self, text):
         await self.tbot.reply_msg(text, self.update, self.context)
+
+    async def cmd_mute(self, mute: Mute, what: str):
+        """Handles a mute command with a duration argument, e.g., /mute_tel 10m"""
+        args = self.context.args or []
+        try:
+            mute.mute(args[0])
+        except (IndexError, ValueError):
+            await self.reply_msg(f"Usage: /{self.mtype} <time>, e.g. 30s, 10m, 2h or 1d")
+            return
+        await self.reply_msg(f"OK: muted {what} for {args[0]}")

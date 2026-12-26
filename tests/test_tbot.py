@@ -1,8 +1,10 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, InvalidToken, TimedOut
 
+from ph4monitlib.mute import Mute
 from ph4monitlib.tbot import TelegramBot, split_message
 
 
@@ -53,3 +55,61 @@ def test_bad_request_is_not_retried():
     with pytest.raises(BadRequest):
         send(bot, "hi")
     assert bot.sent == []
+
+
+def start_bot(errors, disabled=False):
+    """Runs start_with_retry with a start that raises the given errors in turn, then succeeds."""
+    tbot = TelegramBot(disabled=disabled)
+    tbot.start_retry_delay = 0.01
+    calls = []
+
+    async def start():
+        calls.append(tbot.disabled)
+        if errors:
+            raise errors.pop(0)
+
+    async def main():
+        await tbot.start_with_retry(start)
+        if tbot.start_retry_task:
+            assert tbot.disabled  # no sending with a bot that is not running
+            await asyncio.wait_for(tbot.start_retry_task, timeout=5)
+
+    asyncio.run(main())
+    return tbot, calls
+
+
+def test_start_is_retried_after_network_error():
+    tbot, calls = start_bot([TimedOut(), TimedOut()])
+    assert calls == [False, False, False]
+    assert not tbot.disabled
+
+
+def test_invalid_token_is_not_retried():
+    tbot, calls = start_bot([InvalidToken()])
+    assert len(calls) == 1
+    assert tbot.disabled
+
+
+def test_disabled_bot_is_not_started():
+    tbot, calls = start_bot([], disabled=True)
+    assert calls == []
+    assert tbot.disabled
+
+
+def test_help_commands_are_not_duplicated():
+    tbot = TelegramBot()
+    count = len(tbot.help_commands)
+    tbot.add_help_commands(["/a - a"])
+    tbot.add_help_commands(["/a - a", "/b - b"])
+    assert tbot.help_commands[count:] == ["/a - a", "/b - b"]
+
+
+@pytest.mark.parametrize("args, muted", [(["10m"], True), ([], False), (["10"], False), (["x"], False)])
+def test_cmd_mute(args, muted):
+    bot = FakeBot()
+    mute = Mute()
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=1))
+    hlp = TelegramBot().handler_helper("mute_tel", update, SimpleNamespace(bot=bot, args=args))
+    asyncio.run(hlp.cmd_mute(mute, "telegram notifications"))
+    assert mute.is_muted() == muted
+    assert bot.sent[0].startswith("OK: " if muted else "Usage: /mute_tel")
