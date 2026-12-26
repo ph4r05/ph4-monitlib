@@ -8,6 +8,11 @@ Library contains several utility classes that help with building monitoring scri
 - *TcpComm*, for client-server communication via TCP, use JWT protection (not included)
 - *NotifyEmail*, helper for sending notification emails via SMTP server (gmail tested)
 - *TelegramBot*, helper for sending notifications via Telegram, receive messages, send messages
+  - `start_with_retry()` keeps trying in the background when the start fails, e.g., the network is not up yet
+  - failed sends are retried, messages over the Telegram limit are sent in parts
+  - unknown commands from allowed users in private chats are answered with the help
+- *Mute*, mutes notifications for a time such as `30s`, `10m`, `2h` or `1d`
+- *FlapFilter*, decides which state changes to report: silences a flapping item until it is stable again
 
 
 ## Development
